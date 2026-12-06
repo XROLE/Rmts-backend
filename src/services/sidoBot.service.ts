@@ -1079,7 +1079,10 @@ ${status}`;
     }
 
     const hasMore = fetched.length > limit;
-    if (hasMore) fetched = fetched.slice(0, limit);
+    if (hasMore) {
+      const isNewestPage = !(decoded?.ts && decoded?.id);
+      fetched = isNewestPage ? fetched.slice(1) : fetched.slice(0, limit);
+    }
 
     const { data: profile, error: profileError } = await supabase
       .from('roommate_profiles')

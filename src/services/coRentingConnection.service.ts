@@ -768,11 +768,9 @@ class CoRentingConnectionService {
     const { data, error } = await supabase
       .from('roommate_profiles')
       .select(PROFILE_SELECT)
-      .eq('id', id)
+      .or(`id.eq.${id},user_id.eq.${id}`)
       .is('deleted_at', null)
       .eq('is_co_renting', true)
-      .eq('is_active', true)
-      .eq('status', 'active')
       .maybeSingle();
     if (error) {
       throw new Error(`Failed to look up target co-renter: ${error.message}`);
