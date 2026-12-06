@@ -7,6 +7,7 @@ import {
   phoneLookupVariants,
 } from '../utils/normalizePhone.js';
 import { whatsappService } from './whatsapp.service.js';
+import { sidoBotService } from './sidoBot.service.js';
 import { whatsappLifecycleService } from './whatsappLifecycle.service.js';
 import { paystackService } from './paystack.service.js';
 
@@ -115,6 +116,20 @@ function naira(amount: number): string {
 }
 
 class CoRentingConnectionService {
+  private async logAssistantReply(phoneE164: string, text: string): Promise<void> {
+    if (!sidoBotService.enabled || !text) return;
+    try {
+      await sidoBotService.recordAssistantReply(phoneE164, text);
+    } catch (err) {
+      console.error('[corenting] failed to log assistant reply:', err);
+    }
+  }
+
+  private async reply(phoneE164: string, text: string): Promise<void> {
+    await whatsappService.sendText(phoneE164, text);
+    await this.logAssistantReply(phoneE164, text);
+  }
+
   matchConnectionTrigger(text: string): { targetName: string; targetId: string } | null {
     const match = CONNECTION_TRIGGER_PATTERN.exec(text.trim());
     if (!match) return null;
@@ -128,7 +143,7 @@ class CoRentingConnectionService {
     try {
       const target = await this.findTarget(trigger.targetId);
       if (!target) {
-        await whatsappService.sendText(
+        await this.reply(
           phoneE164,
           `I couldn't confirm an active co-renter with the ID ${trigger.targetId}. They may no longer be on the Co-Renters Pool. Please pick someone active from the pool and send me the pre-filled message again.`,
         );
@@ -138,7 +153,7 @@ class CoRentingConnectionService {
       const requester = await this.findProfileByPhone(phoneE164);
       if (!requester) {
         await whatsappLifecycleService.sendRegistrationInvite(phoneE164, name);
-        await whatsappService.sendText(
+        await this.reply(
           phoneE164,
           `I can help you connect with ${firstName(target.full_name)}, but you need a FairNest profile first. I've just sent you the registration form — complete it, then send me this message again.`,
         );
@@ -148,7 +163,7 @@ class CoRentingConnectionService {
       if (requester.status === 'paused' || requester.status === 'suspended') return false;
 
       if (requester.id === target.id) {
-        await whatsappService.sendText(
+        await this.reply(
           phoneE164,
           "That co-renter profile belongs to you, so there's no connection request to make. You can browse other active co-renters on the Co-Renters Pool instead.",
         );
@@ -177,7 +192,7 @@ class CoRentingConnectionService {
     } catch (err) {
       console.error('[corenting] inbound trigger failed:', err);
       try {
-        await whatsappService.sendText(
+        await this.reply(
           phoneE164,
           "Sorry, I couldn't set up that co-renting connection just now. Please try again in a moment.",
         );
@@ -304,7 +319,7 @@ class CoRentingConnectionService {
       throw new Error('Requester has no valid WhatsApp phone');
     }
 
-    await whatsappService.sendText(
+    await this.reply(
       requesterPhone,
       `Payment confirmed — your one-time ${naira(FEE_AMOUNT_NGN)} Co-Renting Matching Fee unlocked up to ${CREDIT_TOTAL} matches. Your request to connect with ${firstName(target.full_name)} has been sent! You have ${remaining} of ${CREDIT_TOTAL} matches remaining.`,
     );
@@ -342,7 +357,7 @@ class CoRentingConnectionService {
       'Choose an option below.',
     ].join('\n');
 
-    await whatsappService.sendText(phoneE164, body);
+    await this.reply(phoneE164, body);
   }
 
   private async sendChoiceButtons(
@@ -359,6 +374,10 @@ class CoRentingConnectionService {
       bodyParams: this.buildAlertParams(recipient, other),
       buttonPayloads: [proceedPayload, declinePayload],
     });
+    await this.logAssistantReply(
+      phoneE164,
+      `I've sent you the options to proceed or decline connecting with ${firstName(other.full_name)}.`,
+    );
   }
 
   private buildAlertParams(recipient: ProfileRow, other: ProfileRow): string[] {
@@ -392,7 +411,7 @@ class CoRentingConnectionService {
   private async handleProceed(phoneE164: string, targetId: string): Promise<boolean> {
     const requester = await this.findProfileByPhone(phoneE164);
     if (!requester) {
-      await whatsappService.sendText(
+      await this.reply(
         phoneE164,
         "I couldn't find your profile, so I can't process that connection. Please register first.",
       );
@@ -412,7 +431,7 @@ class CoRentingConnectionService {
     const request = requestData as RequestRow | null;
 
     if (!request) {
-      await whatsappService.sendText(
+      await this.reply(
         phoneE164,
         "I couldn't find that pending connection request. Send the pre-filled co-renting message again and I'll set it up for you.",
       );
@@ -420,7 +439,7 @@ class CoRentingConnectionService {
     }
 
     if (request.state === 'pending_target_approval') {
-      await whatsappService.sendText(
+      await this.reply(
         phoneE164,
         "Your connection request has already been sent — I'm just waiting for them to confirm. I'll introduce you both as soon as they accept.",
       );
@@ -428,7 +447,7 @@ class CoRentingConnectionService {
     }
 
     if (request.state === 'awaiting_payment') {
-      await whatsappService.sendText(
+      await this.reply(
         phoneE164,
         'Your payment link for this connection has already been sent. Complete that payment and I will forward your request straight away.',
       );
@@ -437,7 +456,7 @@ class CoRentingConnectionService {
 
     const target = await this.findTarget(targetId);
     if (!target) {
-      await whatsappService.sendText(
+      await this.reply(
         phoneE164,
         'That co-renter is no longer active on the pool, so I cannot send the request. Please choose someone else.',
       );
@@ -504,7 +523,7 @@ class CoRentingConnectionService {
       throw new Error(`Failed to attach payment reference: ${requestError.message}`);
     }
 
-    await whatsappService.sendText(
+    await this.reply(
       phoneE164,
       `This is a one-time ${naira(FEE_AMOUNT_NGN)} Co-Renting Matching Fee. It unlocks up to ${CREDIT_TOTAL} match connections and covers 24hr AI-assisted support on WhatsApp.\n\nOnce the payment is confirmed, I'll immediately send your connection request to ${firstName(target.full_name)}.`,
     );
@@ -515,6 +534,10 @@ class CoRentingConnectionService {
       header: 'Co-Renting Matching Fee',
       body: `Pay the one-time ${naira(FEE_AMOUNT_NGN)} fee to connect with ${firstName(target.full_name)}.`,
     });
+    await this.logAssistantReply(
+      phoneE164,
+      `I've sent your payment link — tap "Pay ${naira(FEE_AMOUNT_NGN)} now" to complete the one-time Co-Renting Matching Fee.`,
+    );
   }
 
   private async consumeCreditAndSend(
@@ -547,7 +570,7 @@ class CoRentingConnectionService {
       throw new Error(`Failed to update connection request: ${requestError.message}`);
     }
 
-    await whatsappService.sendText(
+    await this.reply(
       phoneE164,
       `Your request to connect with ${firstName(target.full_name)} has been sent! You have ${remaining} of ${CREDIT_TOTAL} matches remaining.`,
     );
@@ -595,7 +618,7 @@ class CoRentingConnectionService {
         .in('state', ['awaiting_requester_decision', 'awaiting_payment']);
     }
 
-    await whatsappService.sendText(
+    await this.reply(
       phoneE164,
       "No problem — I haven't contacted them, so no action was taken. Reach back out whenever you're ready and I'll pick this up.",
     );
@@ -609,11 +632,11 @@ class CoRentingConnectionService {
   ): Promise<boolean> {
     const request = await this.loadRequest(requestId);
     if (!request) {
-      await whatsappService.sendText(phoneE164, "I couldn't find that connection request.");
+      await this.reply(phoneE164, "I couldn't find that connection request.");
       return true;
     }
     if (request.state !== 'pending_target_approval') {
-      await whatsappService.sendText(
+      await this.reply(
         phoneE164,
         'This connection request has already been answered. No further action is needed.',
       );
@@ -625,13 +648,13 @@ class CoRentingConnectionService {
       this.findProfileById(request.target_profile_id),
     ]);
     if (!requester || !target) {
-      await whatsappService.sendText(phoneE164, 'The profiles for this request are no longer available.');
+      await this.reply(phoneE164, 'The profiles for this request are no longer available.');
       return true;
     }
 
     const targetPhone = this.profilePhone(target);
     if (!targetPhone || !phoneLookupVariants(targetPhone).includes(phoneE164)) {
-      await whatsappService.sendText(
+      await this.reply(
         phoneE164,
         "Only the person being asked can accept or decline this co-renting request.",
       );
@@ -662,12 +685,12 @@ class CoRentingConnectionService {
       const remaining = credit?.paid_at ? credit.credits_remaining : CREDIT_TOTAL;
 
       if (requesterPhone) {
-        await whatsappService.sendText(
+        await this.reply(
           requesterPhone,
           `${firstName(target.full_name)} has declined this connection request, so no contact details were shared. Your match slot has been refunded — you have ${remaining} of ${CREDIT_TOTAL} matches remaining.\n\nYou can browse other active co-renters on the Co-Renters Pool: ${getSiteBaseUrl()}/co-renting-hub`,
         );
       }
-      await whatsappService.sendText(
+      await this.reply(
         phoneE164,
         `Thanks for letting us know, ${firstName(target.full_name)}. I've let them know and released their match slot.`,
       );
@@ -687,7 +710,7 @@ class CoRentingConnectionService {
       'FairNest safety reminder: meet in a public place first, agree on house rules and budgets upfront, and never transfer rent to an individual\'s personal account.';
 
     if (requesterPhone) {
-      await whatsappService.sendText(
+      await this.reply(
         requesterPhone,
         [
           `🎉 You're connected with ${target.full_name}!`,
@@ -706,7 +729,7 @@ class CoRentingConnectionService {
       );
     }
 
-    await whatsappService.sendText(
+    await this.reply(
       phoneE164,
       [
         `🎉 ${requester.full_name} accepted and you're now connected!`,

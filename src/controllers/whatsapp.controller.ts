@@ -129,6 +129,17 @@ export async function whatsappWebhookPost(req: Request, res: Response) {
 
         const text = String(message.text?.body ?? '');
 
+        const isConnectionTrigger = Boolean(
+          coRentingConnectionService.matchConnectionTrigger(text),
+        );
+        if (isConnectionTrigger && sidoBotService.enabled) {
+          try {
+            await sidoBotService.recordInboundCommand(phoneE164, text);
+          } catch (err) {
+            console.error('[whatsapp] failed to log co-renting command to sido history:', err);
+          }
+        }
+
         if (await coRentingConnectionService.handleInboundTrigger(phoneE164, contactName, text)) {
           continue;
         }
@@ -138,7 +149,9 @@ export async function whatsappWebhookPost(req: Request, res: Response) {
         if (sidoBotService.enabled) {
           console.log(`[whatsapp] text from ${phoneE164} -> sido bot`);
           void sidoBotService
-            .handleInboundText(phoneE164, contactName, text)
+            .handleInboundText(phoneE164, contactName, text, undefined, {
+              skipUserLog: isConnectionTrigger,
+            })
             .catch((err) => console.error('[whatsapp] sido bot failed:', err));
           continue;
         }
@@ -255,6 +268,22 @@ export async function whatsappWebhookPost(req: Request, res: Response) {
               }
             }
           } else if (payload.startsWith('CORENT_')) {
+            if (sidoBotService.enabled) {
+              const choiceLabel =
+                buttonText ||
+                (payload.startsWith('CORENT_PROCEED_')
+                  ? 'Yes, proceed'
+                  : payload.startsWith('CORENT_DECLINE_')
+                    ? 'No, decline'
+                    : payload.startsWith('CORENT_ACCEPT_')
+                      ? 'Yes, I accept'
+                      : 'No, I decline');
+              try {
+                await sidoBotService.recordInboundCommand(phoneE164, choiceLabel);
+              } catch (err) {
+                console.error('[whatsapp] failed to log co-renting button to sido history:', err);
+              }
+            }
             const handled = await coRentingConnectionService.handleButtonReply(
               phoneE164,
               payload,

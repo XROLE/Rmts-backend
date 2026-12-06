@@ -105,13 +105,14 @@ export class SidoBotService {
     name: string,
     text: string,
     context?: string,
+    options?: { skipUserLog?: boolean },
   ): Promise<void> {
     const conversation = await this.ensureConversation(phoneE164);
     // Optional situational context (e.g. the user just tapped a welcome
     // template button) is recorded as a system message BEFORE the user's
     // message so ordering in history is deterministic.
     if (context) await this.logMessage(phoneE164, 'system', context);
-    await this.logMessage(phoneE164, 'user', text);
+    if (!options?.skipUserLog) await this.logMessage(phoneE164, 'user', text);
     await this.touchConversation(phoneE164);
 
     // When handover pausing is on, a human agent owns a handed-off chat and
@@ -594,6 +595,19 @@ ${status}`;
     if (error) {
       console.error('[sido] failed to log message:', error.message);
     }
+  }
+
+  async recordInboundCommand(phoneE164: string, text: string): Promise<void> {
+    await this.ensureConversation(phoneE164);
+    await this.logMessage(phoneE164, 'user', text);
+    await this.touchConversation(phoneE164);
+  }
+
+  async recordAssistantReply(phoneE164: string, text: string): Promise<void> {
+    if (!text) return;
+    await this.ensureConversation(phoneE164);
+    await this.logMessage(phoneE164, 'assistant', text);
+    await this.touchConversation(phoneE164);
   }
 
   /** Formats a budget range as "lo - hi" (in thousands), matching Sido's voice. */
