@@ -41,6 +41,12 @@ interface SendCtaUrlInput {
   header?: string;
 }
 
+interface SendReplyButtonsInput {
+  to: string;
+  body: string;
+  buttons: Array<{ id: string; title: string }>;
+}
+
 interface SendTemplateInput {
   to: string;
   name: string;
@@ -145,6 +151,36 @@ export class WhatsAppService {
     return { wamId };
   }
 
+  async sendReplyButtons(input: SendReplyButtonsInput) {
+    if (input.buttons.length < 1 || input.buttons.length > 3) {
+      throw new HttpError(400, 'WhatsApp reply buttons must be between 1 and 3');
+    }
+    for (const button of input.buttons) {
+      if ([...button.title].length > 20) {
+        throw new HttpError(400, `WhatsApp reply button title exceeds 20 characters: ${button.title}`);
+      }
+    }
+
+    const message: Record<string, unknown> = {
+      recipient_type: 'individual',
+      messaging_product: 'whatsapp',
+      to: input.to,
+      type: 'interactive',
+      interactive: {
+        type: 'button',
+        body: { text: input.body },
+        action: {
+          buttons: input.buttons.map((button) => ({
+            type: 'reply',
+            reply: { id: button.id, title: button.title },
+          })),
+        },
+      },
+    };
+    const { wamId } = await this.postMessage(input.to, message);
+    return { wamId };
+  }
+
   /**
    * Sends an approved message template (used as the registration greeting
    * until the interactive Flow is published). Body params fill the template's
@@ -175,8 +211,8 @@ export class WhatsAppService {
         components.push({
           type: 'button',
           sub_type: 'quick_reply',
-          index,
-          parameters: [{ type: 'text', text: payload }],
+          index: String(index),
+          parameters: [{ type: 'payload', payload }],
         });
       });
     }

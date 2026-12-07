@@ -367,13 +367,25 @@ class CoRentingConnectionService {
     proceedPayload: string,
     declinePayload: string,
   ): Promise<void> {
-    await whatsappService.sendTemplate({
-      to: phoneE164,
-      name: MATCH_TEMPLATE_NAME,
-      language: MATCH_TEMPLATE_LANG,
-      bodyParams: this.buildAlertParams(recipient, other),
-      buttonPayloads: [proceedPayload, declinePayload],
-    });
+    try {
+      await whatsappService.sendTemplate({
+        to: phoneE164,
+        name: MATCH_TEMPLATE_NAME,
+        language: MATCH_TEMPLATE_LANG,
+        bodyParams: this.buildAlertParams(recipient, other),
+        buttonPayloads: [proceedPayload, declinePayload],
+      });
+    } catch (err) {
+      console.error('[corenting] match template failed, sending reply buttons:', err);
+      await whatsappService.sendReplyButtons({
+        to: phoneE164,
+        body: `Would you like to proceed with connecting to ${firstName(other.full_name)}?`,
+        buttons: [
+          { id: proceedPayload, title: 'Yes, proceed' },
+          { id: declinePayload, title: 'No, decline' },
+        ],
+      });
+    }
     await this.logAssistantReply(
       phoneE164,
       `I've sent you the options to proceed or decline connecting with ${firstName(other.full_name)}.`,

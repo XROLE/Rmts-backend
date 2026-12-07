@@ -324,6 +324,57 @@ export async function whatsappWebhookPost(req: Request, res: Response) {
         continue;
       }
 
+      if (message?.type === 'interactive' && message?.interactive?.type === 'button_reply') {
+        const phoneE164 = normalizeAnyPhoneToE164(from);
+        if (!phoneE164) {
+          console.warn('[whatsapp] ignored interactive button without a valid sender phone');
+          continue;
+        }
+
+        const buttonLabel = String(message.interactive.button_reply?.title ?? '');
+        const payload = String(message.interactive.button_reply?.id ?? '');
+        const messageId = String(message.id ?? '');
+        if (messageId) {
+          const { data: inserted, error: logError } = await supabase
+            .from('whatsapp_messages')
+            .upsert(
+              {
+                wam_id: messageId,
+                phone: phoneE164,
+                direction: 'inbound',
+                message_type: 'button_reply',
+                payload: { title: buttonLabel, id: payload },
+              },
+              { onConflict: 'wam_id', ignoreDuplicates: true },
+            )
+            .select('wam_id');
+
+          if (logError) {
+            console.error('[whatsapp] failed to log interactive button:', logError.message);
+          } else if (!inserted || inserted.length === 0) {
+            console.log(`[whatsapp] duplicate interactive button skipped: ${messageId}`);
+            continue;
+          }
+        }
+
+        if (payload.startsWith('CORENT_')) {
+          if (sidoBotService.enabled) {
+            try {
+              await sidoBotService.recordInboundCommand(phoneE164, buttonLabel || payload);
+            } catch (err) {
+              console.error('[whatsapp] failed to log co-renting button to sido history:', err);
+            }
+          }
+          try {
+            const handled = await coRentingConnectionService.handleButtonReply(phoneE164, payload);
+            console.log(`[whatsapp] co-renting interactive button from ${phoneE164} ->`, handled);
+          } catch (err) {
+            console.error('[whatsapp] co-renting interactive button failed:', err);
+          }
+        }
+        continue;
+      }
+
       const nfmReply =
         message?.type === 'interactive' &&
         message?.interactive?.type === 'nfm_reply' &&
