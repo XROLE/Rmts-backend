@@ -1,5 +1,7 @@
 import { supabase } from '../config/supabase.js';
 import { HttpError } from '../middleware/errorHandler.js';
+import { scoreCoRenter, toCoRentingMatchable } from './coRentingMatchScore.js';
+import type { CoRentingMatchBreakdown } from './coRentingMatchScore.js';
 import type {
   CoRentingMatchingStatus,
   GetCoRentersInput,
@@ -8,6 +10,13 @@ import type {
 
 const CO_RENTING_SELECT =
   'id, user_id, full_name, phone_number, email, gender, age_range, state, marital_status, religion, preferred_locations, budget_min, budget_max, expected_move_in_date, occupation, smoking_habit, allows_pets, sleep_habit, personal_bio, tribe, ideal_flatmate_description, user_bio, is_co_renting, co_renting_matching_status, status, is_active, referred_by_code, created_at, updated_at';
+
+interface CoRenterRow extends Record<string, unknown> {
+  id: string;
+  created_at: string;
+  matchScore?: number;
+  matchBreakdown?: CoRentingMatchBreakdown;
+}
 
 export class CoRentingService {
   /**
@@ -57,7 +66,10 @@ export class CoRentingService {
    * paginated. Soft-deleted profiles are excluded. An optional matching
    * status filter narrows the directory.
    */
-  async listCoRenters(filters: GetCoRentersInput) {
+  async listCoRenters(
+    filters: GetCoRentersInput,
+    viewer: Record<string, unknown> | null = null,
+  ) {
     const applyFilters = (q: any) => {
       q = q.eq('is_co_renting', true).is('deleted_at', null);
       if (filters.matchingStatus) {
@@ -69,9 +81,7 @@ export class CoRentingService {
     const [listResult, countResult] = await Promise.all([
       applyFilters(
         supabase.from('roommate_profiles').select(CO_RENTING_SELECT),
-      )
-        .order('created_at', { ascending: false })
-        .range(filters.offset, filters.offset + filters.limit - 1),
+      ).order('created_at', { ascending: false }),
       applyFilters(
         supabase
           .from('roommate_profiles')
@@ -86,8 +96,26 @@ export class CoRentingService {
       throw new HttpError(500, `Failed to count co-renters: ${countResult.error.message}`);
     }
 
+    let items = (listResult.data ?? []) as CoRenterRow[];
+
+    if (viewer) {
+      const viewerMatchable = toCoRentingMatchable(viewer);
+      items = items.map((row) => {
+        const { score, breakdown } = scoreCoRenter(
+          viewerMatchable,
+          toCoRentingMatchable(row),
+        );
+        return { ...row, matchScore: score, matchBreakdown: breakdown };
+      });
+      items.sort(
+        (a, b) =>
+          (b.matchScore ?? 0) - (a.matchScore ?? 0) ||
+          new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
+      );
+    }
+
     return {
-      items: listResult.data ?? [],
+      items: items.slice(filters.offset, filters.offset + filters.limit),
       total: countResult.count ?? 0,
     };
   }
