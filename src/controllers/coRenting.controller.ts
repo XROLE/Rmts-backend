@@ -35,12 +35,10 @@ export const setCoRentingInterest = asyncHandler(
 export const getCoRenters = asyncHandler(
   async (req: CoRenterAccessRequest, res: Response) => {
     const filters = req.query as unknown as GetCoRentersInput;
-    const [renters, viewer] = await Promise.all([
-      coRentingService.listCoRenters(filters),
-      req.coRenting?.profileId
-        ? coRentingService.getViewerProfile(req.coRenting.profileId)
-        : Promise.resolve(null),
-    ]);
+    const viewer = req.coRenting?.profileId
+      ? await coRentingService.getViewerProfile(req.coRenting.profileId)
+      : null;
+    const renters = await coRentingService.listCoRenters(filters, viewer);
     const { items, total } = renters;
 
     res.status(200).json({

@@ -52,6 +52,23 @@ export async function requireCoRenterAccess(
     }
 
     req.user = { id: authData.user.id, email: authData.user.email ?? undefined };
+
+    const { data: profile, error: profileError } = await supabase
+      .from('roommate_profiles')
+      .select('id')
+      .eq('user_id', authData.user.id)
+      .is('deleted_at', null)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (profileError) {
+      throw new HttpError(500, `Failed to resolve viewer profile: ${profileError.message}`);
+    }
+    if (profile) {
+      req.coRenting = { profileId: profile.id };
+    }
+
     return next();
   } catch (err) {
     return next(err);
