@@ -187,6 +187,7 @@ class CoRentingConnectionService {
         target,
         `${PROCEED_PREFIX}${target.id}`,
         `${DECLINE_PREFIX}${target.id}`,
+        { preferInteractive: true },
       );
       return true;
     } catch (err) {
@@ -366,18 +367,10 @@ class CoRentingConnectionService {
     other: ProfileRow,
     proceedPayload: string,
     declinePayload: string,
+    options: { preferInteractive?: boolean } = {},
   ): Promise<void> {
-    try {
-      await whatsappService.sendTemplate({
-        to: phoneE164,
-        name: MATCH_TEMPLATE_NAME,
-        language: MATCH_TEMPLATE_LANG,
-        bodyParams: this.buildAlertParams(recipient, other),
-        buttonPayloads: [proceedPayload, declinePayload],
-      });
-    } catch (err) {
-      console.error('[corenting] match template failed, sending reply buttons:', err);
-      await whatsappService.sendReplyButtons({
+    const sendInteractive = () =>
+      whatsappService.sendReplyButtons({
         to: phoneE164,
         body: `Would you like to proceed with connecting to ${firstName(other.full_name)}?`,
         buttons: [
@@ -385,11 +378,34 @@ class CoRentingConnectionService {
           { id: declinePayload, title: 'No, decline' },
         ],
       });
+    const sendTemplate = () =>
+      whatsappService.sendTemplate({
+        to: phoneE164,
+        name: MATCH_TEMPLATE_NAME,
+        language: MATCH_TEMPLATE_LANG,
+        bodyParams: this.buildAlertParams(recipient, other),
+        buttonPayloads: [proceedPayload, declinePayload],
+      });
+
+    const senders = options.preferInteractive
+      ? [sendInteractive, sendTemplate]
+      : [sendTemplate, sendInteractive];
+    let lastError: unknown;
+    for (const send of senders) {
+      try {
+        const { wamId } = await send();
+        console.log('[corenting] choice buttons sent to', phoneE164, 'wamId:', wamId);
+        await this.logAssistantReply(
+          phoneE164,
+          `I've sent you the options to proceed or decline connecting with ${firstName(other.full_name)}.`,
+        );
+        return;
+      } catch (err) {
+        lastError = err;
+        console.error('[corenting] choice button send failed:', err);
+      }
     }
-    await this.logAssistantReply(
-      phoneE164,
-      `I've sent you the options to proceed or decline connecting with ${firstName(other.full_name)}.`,
-    );
+    throw lastError ?? new Error('Failed to send choice buttons');
   }
 
   private buildAlertParams(recipient: ProfileRow, other: ProfileRow): string[] {
