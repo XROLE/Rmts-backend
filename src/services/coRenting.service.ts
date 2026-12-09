@@ -9,7 +9,7 @@ import type {
 } from '../schemas/coRenting.schema.js';
 
 const CO_RENTING_SELECT =
-  'id, user_id, full_name, phone_number, email, gender, age_range, state, marital_status, religion, preferred_locations, budget_min, budget_max, expected_move_in_date, occupation, smoking_habit, allows_pets, sleep_habit, personal_bio, tribe, ideal_flatmate_description, user_bio, is_co_renting, co_renting_matching_status, status, is_active, referred_by_code, created_at, updated_at';
+  'id, user_id, full_name, phone_number, email, gender, age_range, state, marital_status, religion, preferred_locations, budget_min, budget_max, expected_move_in_date, occupation, smoking_habit, allows_pets, sleep_habit, personal_bio, tribe, ideal_flatmate_description, user_bio, is_co_renting, co_renting_matching_status, status, payment_status, is_active, referred_by_code, created_at, updated_at';
 
 interface CoRenterRow extends Record<string, unknown> {
   id: string;
