@@ -813,6 +813,27 @@ ${status}`;
     return true;
   }
 
+  async notifyPaymentRefunded(
+    input: StatusChangeProfileInput,
+    reason?: string,
+  ): Promise<boolean> {
+    const phoneE164 =
+      normalizePhoneToE164(input.phone_number) ??
+      normalizeAnyPhoneToE164(input.phone_number);
+    if (!phoneE164) {
+      console.warn('[sido] payment refunded skipped: invalid phone', input.phone_number);
+      return false;
+    }
+
+    const firstName = input.full_name.trim().split(/\s+/)[0] || 'there';
+    const detail = reason?.trim();
+    const message = `Hi ${firstName}, your payment has been refunded${detail ? `: ${detail}` : ''}. If you have any questions, reply here or contact our support line 08034363218.`;
+
+    await this.ensureConversation(phoneE164);
+    await this.logMessage(phoneE164, 'assistant', message);
+    return true;
+  }
+
   /**
    * Sends the profile_reactivated_notice template to a profile owner when an
    * admin reactivates their request. The message (Sido's voice) confirms the

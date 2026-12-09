@@ -152,15 +152,19 @@ export class PaymentService {
       console.error('Failed to update pending balance:', balanceError.message);
     }
 
-    // Move the paying roommate along the lifecycle: matched -> pending_payment.
-    const { error: statusError } = await supabase
+    const { error: paymentStatusError } = await supabase
       .from('roommate_profiles')
-      .update({ status: 'pending_payment' })
-      .eq('id', roommateProfileId)
-      .eq('status', 'matched');
+      .update({
+        payment_status: 'pending',
+        payment_updated_at: new Date().toISOString(),
+      })
+      .eq('id', roommateProfileId);
 
-    if (statusError) {
-      console.error('Failed to update roommate status:', statusError.message);
+    if (paymentStatusError) {
+      console.error(
+        'Failed to update roommate payment status:',
+        paymentStatusError.message,
+      );
     }
 
     const transaction = {
@@ -344,6 +348,21 @@ export class PaymentService {
       .from('payment_links')
       .update({ status: 'paid', paid_at: now })
       .eq('paystack_reference', reference);
+
+    if (commission.roommate_profile_id) {
+      const { error: profileStatusError } = await supabase
+        .from('roommate_profiles')
+        .update({ payment_status: 'paid', payment_updated_at: now })
+        .eq('id', commission.roommate_profile_id)
+        .eq('payment_status', 'pending');
+
+      if (profileStatusError) {
+        console.error(
+          'Failed to mark roommate payment as paid:',
+          profileStatusError.message,
+        );
+      }
+    }
 
     return { handled: true, commission };
   }

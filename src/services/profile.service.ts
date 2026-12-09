@@ -1,17 +1,16 @@
 import { HttpError } from '../middleware/errorHandler.js';
 import { supabase } from '../config/supabase.js';
 import type { UpdateProfileInput, SearchProfilesInput } from '../schemas/profile.schema.js';
+import type {
+  ProfilePaymentStatus,
+  UpdatableProfileStatus,
+} from '../constants/profileStatus.js';
 import {
   normalizeAnyPhoneToE164,
   phoneLookupVariants,
 } from '../utils/normalizePhone.js';
 import { userService } from './user.service.js';
 
-/**
- * Lifecycle states in which a request can no longer be edited by the user.
- * Editing is blocked once a match has been found or payment is in flight, to
- * avoid tampering with an active match. Allowed: new, reviewing, paused.
- */
 /**
  * Quotes a value for use as a single element inside a PostgREST array literal
  * (e.g. `preferred_locations.cs.{...}`). Wrapping in double quotes keeps
@@ -22,16 +21,10 @@ function quoteArrayElement(value: string): string {
   return `"${value.replace(/"/g, '""')}"`;
 }
 
-const LOCKED_EDIT_STATUSES = [
-  'potential_match_found',
-  'waiting_approval',
-  'payment_pending',
-  'paused',
-  'suspended',
-] as const;
+const LOCKED_EDIT_STATUSES = ['matched', 'paused', 'suspended'] as const;
 
 const EDITABLE_SELECT =
-  'id, full_name, email, phone_number, gender, age_range, state, preferred_locations, budget_min, budget_max, expected_move_in_date, occupation, allows_pets, sleep_habit, personal_bio, referred_by_code, status, is_active, is_co_renting, status_reason, paused_at, suspended_at, created_at, updated_at';
+  'id, full_name, email, phone_number, gender, age_range, state, preferred_locations, budget_min, budget_max, expected_move_in_date, occupation, allows_pets, sleep_habit, personal_bio, referred_by_code, status, payment_status, payment_updated_at, is_active, is_co_renting, status_reason, paused_at, suspended_at, created_at, updated_at';
 
 export interface CreateProfilePayload {
   email: string;
@@ -150,7 +143,7 @@ export class ProfileService {
 
     const { data: profile, error: findError } = await supabase
       .from('roommate_profiles')
-      .select('id, status, budget_min, budget_max')
+      .select('id, status, payment_status, budget_min, budget_max')
       .in('phone_number', variants)
       .order('created_at', { ascending: false })
       .limit(1)
@@ -162,7 +155,10 @@ export class ProfileService {
     if (!profile) {
       throw new HttpError(404, 'No roommate request found for this phone number');
     }
-    if (LOCKED_EDIT_STATUSES.includes(profile.status as never)) {
+    if (
+      LOCKED_EDIT_STATUSES.includes(profile.status as never) ||
+      profile.payment_status !== 'unpaid'
+    ) {
       throw new HttpError(
         409,
         'This request can no longer be edited because a match has been initiated',
@@ -221,14 +217,7 @@ export class ProfileService {
    */
   async updateStatus(
     id: string,
-    status:
-      | 'paused'
-      | 'suspended'
-      | 'active'
-      | 'matched'
-      | 'pending_payment'
-      | 'paid'
-      | 'rematch',
+    status: UpdatableProfileStatus,
     reason?: string,
   ) {
     const { data: existing, error: findError } = await supabase
@@ -251,15 +240,11 @@ export class ProfileService {
     };
 
     if (status === 'active' || status === 'rematch') {
-      // Reactivation / re-match: return the profile to the matching pool,
-      // clearing any prior pause/suspension audit data and reason.
       patch.is_active = true;
       patch.status_reason = null;
       patch.paused_at = null;
       patch.suspended_at = null;
     } else if (status === 'paused' || status === 'suspended') {
-      // Pausing or suspending removes the profile from the matching pool and
-      // records the transition timestamp (plus a reason for suspension).
       patch.is_active = false;
       patch.status_reason = reason ?? null;
       if (status === 'paused') {
@@ -268,9 +253,6 @@ export class ProfileService {
         patch.suspended_at = now;
       }
     } else {
-      // matched / pending_payment / paid are terminal lifecycle states that
-      // take the profile out of the matching pool; no pause/suspension audit
-      // timestamps are recorded for them.
       patch.is_active = false;
       patch.status_reason = reason ?? null;
     }
@@ -292,9 +274,45 @@ export class ProfileService {
     return data;
   }
 
+  async updatePaymentStatus(id: string, paymentStatus: ProfilePaymentStatus) {
+    const { data: existing, error: findError } = await supabase
+      .from('roommate_profiles')
+      .select('id')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (findError) {
+      throw new HttpError(500, `Failed to find profile: ${findError.message}`);
+    }
+    if (!existing) {
+      throw new HttpError(404, 'No roommate profile found for the given id');
+    }
+
+    const now = new Date().toISOString();
+    const { data, error: updateError } = await supabase
+      .from('roommate_profiles')
+      .update({
+        payment_status: paymentStatus,
+        payment_updated_at: now,
+        updated_at: now,
+      })
+      .eq('id', id)
+      .select(EDITABLE_SELECT)
+      .single();
+
+    if (updateError) {
+      throw new HttpError(
+        500,
+        `Failed to update profile payment status: ${updateError.message}`,
+      );
+    }
+
+    return data;
+  }
+
   /**
-   * Returns admin dashboard profile metrics across the four lifecycle states:
-   * all profiles, new (unmatched), pending payment, and fully connected (paid).
+   * Returns admin dashboard profile metrics: all profiles, new (unmatched),
+   * pending payment, and fully paid. Payment counts come from payment_status.
    * All values are exact head-counts against roommate_profiles.
    */
   async getDashboardStats() {
@@ -310,11 +328,11 @@ export class ProfileService {
         supabase
           .from('roommate_profiles')
           .select('id', { count: 'exact', head: true })
-          .eq('status', 'pending_payment'),
+          .eq('payment_status', 'pending'),
         supabase
           .from('roommate_profiles')
           .select('id', { count: 'exact', head: true })
-          .eq('status', 'paid'),
+          .eq('payment_status', 'paid'),
       ]);
 
     if (totalRes.error) {
@@ -355,12 +373,12 @@ export class ProfileService {
    *  - maxBudget: profile budget_min <= maxBudget (fits within the cap)
    *    -> together these yield range-overlap with [minBudget, maxBudget]
    *  - moveInDateFrom/To: inclusive date range on expected_move_in_date
-   *  - status / gender: exact match
+   *  - status / paymentStatus / gender: exact match
    *  - isActive: exact match (defaults to true when omitted)
    */
   async search(filters: SearchProfilesInput) {
     const select =
-      'id, full_name, phone_number, email, gender, age_range, state, marital_status, religion, preferred_locations, budget_min, budget_max, expected_move_in_date, occupation, smoking_habit, allows_pets, sleep_habit, personal_bio, referred_by_code, status, is_active, is_co_renting, agreed_to_terms, created_at, updated_at';
+      'id, full_name, phone_number, email, gender, age_range, state, marital_status, religion, preferred_locations, budget_min, budget_max, expected_move_in_date, occupation, smoking_habit, allows_pets, sleep_habit, personal_bio, referred_by_code, status, payment_status, payment_updated_at, is_active, is_co_renting, agreed_to_terms, created_at, updated_at';
 
     const applyFilters = (q: any) => {
       q = q.ilike('state', filters.state);
@@ -392,6 +410,9 @@ export class ProfileService {
       }
       if (filters.status) {
         q = q.eq('status', filters.status);
+      }
+      if (filters.paymentStatus) {
+        q = q.eq('payment_status', filters.paymentStatus);
       }
       if (filters.gender) {
         q = q.eq('gender', filters.gender);
@@ -431,7 +452,7 @@ export class ProfileService {
    */
   async listAll(limit: number, offset: number) {
     const select =
-      'id, full_name, phone_number, email, gender, age_range, state, marital_status, religion, preferred_locations, budget_min, budget_max, expected_move_in_date, occupation, smoking_habit, allows_pets, sleep_habit, personal_bio, referred_by_code, status, is_active, is_co_renting, agreed_to_terms, created_at, updated_at';
+      'id, full_name, phone_number, email, gender, age_range, state, marital_status, religion, preferred_locations, budget_min, budget_max, expected_move_in_date, occupation, smoking_habit, allows_pets, sleep_habit, personal_bio, referred_by_code, status, payment_status, payment_updated_at, is_active, is_co_renting, agreed_to_terms, created_at, updated_at';
 
     const [listResult, countResult] = await Promise.all([
       supabase
