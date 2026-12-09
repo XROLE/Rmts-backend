@@ -11,6 +11,7 @@ import {
   searchProfilesSchema,
   updateProfileSchema,
   updateProfileStatusSchema,
+  updateProfilePaymentStatusSchema,
 } from '../schemas/profile.schema.js';
 import {
   createProfile,
@@ -21,6 +22,7 @@ import {
   searchProfiles,
   updateProfileByPhone,
   updateProfileStatus,
+  updateProfilePaymentStatus,
 } from '../controllers/profile.controller.js';
 
 const router = Router();
@@ -44,6 +46,14 @@ router.patch(
   requireAdmin,
   validate(updateProfileStatusSchema),
   updateProfileStatus,
+);
+
+router.patch(
+  '/:id/payment-status',
+  requireAuth,
+  requireAdmin,
+  validate(updateProfilePaymentStatusSchema),
+  updateProfilePaymentStatus,
 );
 
 // Super-admin-only: soft-delete (deactivate) a roommate profile by id.

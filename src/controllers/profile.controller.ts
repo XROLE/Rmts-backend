@@ -9,6 +9,7 @@ import type {
   GetProfileByLookupInput,
   SearchProfilesInput,
   UpdateProfileStatusInput,
+  UpdateProfilePaymentStatusInput,
 } from '../schemas/profile.schema.js';
 import type { StatusChangeProfileInput } from '../services/whatsappLifecycle.service.js';
 
@@ -94,9 +95,37 @@ export const updateProfileStatus = asyncHandler(
       message:
         status === 'active'
           ? 'Roommate request reactivated successfully'
-          : status === 'paid'
-            ? 'Roommate request marked as paid successfully'
-            : `Roommate request ${status} successfully`,
+          : `Roommate request ${status} successfully`,
+      data: profile,
+    });
+  },
+);
+
+export const updateProfilePaymentStatus = asyncHandler(
+  async (req: AuthenticatedRequest, res: Response) => {
+    const { id } = req.params as UpdateProfilePaymentStatusInput['params'];
+    const { paymentStatus, reason, sendTemplate } =
+      req.body as UpdateProfilePaymentStatusInput['body'];
+
+    const profile = await profileService.updatePaymentStatus(id, paymentStatus);
+
+    void whatsappLifecycleService
+      .sendProfilePaymentStatusTemplate(profile as StatusChangeProfileInput, paymentStatus, {
+        sendTemplate,
+        reason,
+      })
+      .then((sent) =>
+        console.log(
+          `[profile] payment status template ${sent ? 'sent' : 'skipped'} (${paymentStatus})`,
+        ),
+      )
+      .catch((err) =>
+        console.error('[profile] payment status template failed:', err),
+      );
+
+    res.status(200).json({
+      success: true,
+      message: `Roommate payment status ${paymentStatus} successfully`,
       data: profile,
     });
   },

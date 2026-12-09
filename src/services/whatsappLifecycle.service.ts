@@ -10,6 +10,7 @@ import { emailService } from './email.service.js';
 import { createCoRentingLinkToken } from './coRentingLinkToken.service.js';
 import { getReplacementFormBaseUrl } from '../config/site.js';
 import { normalizePhoneToE164, normalizeAnyPhoneToE164, phoneLookupVariants } from '../utils/normalizePhone.js';
+import type { ProfilePaymentStatus } from '../constants/profileStatus.js';
 
 const FLOW_ONBOARDING_ID = process.env.WHATSAPP_FLOW_ONBOARDING_ID ?? '';
 const FLOW_MATCH_ID = process.env.WHATSAPP_FLOW_MATCH_ID ?? '';
@@ -613,29 +614,9 @@ export class WhatsAppLifecycleService {
    */
   async sendProfileStatusTemplate(
     input: StatusChangeProfileInput,
-    status:
-      | 'paused'
-      | 'suspended'
-      | 'active'
-      | 'matched'
-      | 'pending_payment'
-      | 'paid'
-      | 'rematch',
+    status: 'paused' | 'suspended' | 'active' | 'matched' | 'rematch',
     opts: { sendTemplate: boolean },
   ): Promise<boolean> {
-    // Active and paid send their notification template by default, matching
-    // the always-send behavior of paused/suspended. `sendTemplate === false`
-    // is the only explicit opt-out; the env master flags
-    // (WHATSAPP_PAYMENT_CONFIRMATION_TEMPLATE_ENABLED /
-    // WHATSAPP_PROFILE_REACTIVATED_TEMPLATE_ENABLED) remain a global
-    // kill-switch. The remaining lifecycle states
-    // (matched/pending_payment/rematch) have no template.
-    if (status === 'paid') {
-      if (opts.sendTemplate !== false) {
-        return sidoBotService.notifyPaymentConfirmation(input);
-      }
-      return false;
-    }
     if (status === 'active') {
       if (opts.sendTemplate !== false) {
         return sidoBotService.notifyProfileReactivated(input);
@@ -644,6 +625,23 @@ export class WhatsAppLifecycleService {
     }
     if (status === 'paused' || status === 'suspended') {
       return sidoBotService.notifyProfileStatusChange(input, status);
+    }
+    return false;
+  }
+
+  async sendProfilePaymentStatusTemplate(
+    input: StatusChangeProfileInput,
+    paymentStatus: ProfilePaymentStatus,
+    opts: { sendTemplate: boolean; reason?: string },
+  ): Promise<boolean> {
+    if (paymentStatus === 'paid') {
+      if (opts.sendTemplate !== false) {
+        return sidoBotService.notifyPaymentConfirmation(input);
+      }
+      return false;
+    }
+    if (paymentStatus === 'refunded') {
+      return sidoBotService.notifyPaymentRefunded(input, opts.reason);
     }
     return false;
   }
@@ -1709,11 +1707,11 @@ export class WhatsAppLifecycleService {
     const name = profile?.full_name ?? 'there';
     const email = profile?.email ?? syntheticEmail(phone);
 
-    // Record the person as matched and paid.
+    // Record the person's payment as paid.
     if (profile?.id) {
       const { error: statusError } = await supabase
         .from('roommate_profiles')
-        .update({ status: 'paid' })
+        .update({ payment_status: 'paid' })
         .eq('id', profile.id);
       if (statusError) {
         console.error('[whatsapp] failed to mark profile paid:', statusError.message);

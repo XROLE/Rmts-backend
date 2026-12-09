@@ -1,5 +1,10 @@
 import { z } from 'zod';
 import { SUPPORTED_PHONE_REGEX } from '../utils/normalizePhone.js';
+import {
+  PROFILE_PAYMENT_STATUSES,
+  PROFILE_STATUSES,
+  UPDATABLE_PROFILE_STATUSES,
+} from '../constants/profileStatus.js';
 
 const GENDER = z.enum(['male', 'female', 'no_preference']);
 const MARITAL_STATUS = z.enum([
@@ -123,7 +128,8 @@ export const searchProfilesSchema = z
             message: 'moveInDateTo must be a YYYY-MM-DD date',
           })
           .optional(),
-        status: z.string().max(50).optional(),
+        status: z.enum(PROFILE_STATUSES).optional(),
+        paymentStatus: z.enum(PROFILE_PAYMENT_STATUSES).optional(),
         gender: GENDER.optional(),
         isActive: z.coerce.boolean().optional(),
         limit: z.coerce.number().int().min(1).max(100).default(20),
@@ -216,15 +222,7 @@ export const updateProfileStatusSchema = z.object({
   }),
   body: z
     .object({
-      status: z.enum([
-        'paused',
-        'suspended',
-        'active',
-        'matched',
-        'pending_payment',
-        'paid',
-        'rematch',
-      ]),
+      status: z.enum(UPDATABLE_PROFILE_STATUSES),
       sendTemplate: z.boolean({
         errorMap: () => ({ message: 'sendTemplate (boolean) is required' }),
       }),
@@ -235,6 +233,29 @@ export const updateProfileStatusSchema = z.object({
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: 'A reason is required when suspending a profile',
+          path: ['reason'],
+        });
+      }
+    }),
+});
+
+export const updateProfilePaymentStatusSchema = z.object({
+  params: z.object({
+    id: z.string().uuid('A valid profile id (uuid) is required'),
+  }),
+  body: z
+    .object({
+      paymentStatus: z.enum(PROFILE_PAYMENT_STATUSES),
+      sendTemplate: z.boolean({
+        errorMap: () => ({ message: 'sendTemplate (boolean) is required' }),
+      }),
+      reason: z.string().max(500, 'Reason must be 500 characters or fewer').optional(),
+    })
+    .superRefine((data, ctx) => {
+      if (data.paymentStatus === 'refunded' && !data.reason?.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'A reason is required when refunding a payment',
           path: ['reason'],
         });
       }
@@ -259,6 +280,10 @@ export type SearchProfilesInput = z.infer<
 
 export type UpdateProfileStatusInput = z.infer<
   typeof updateProfileStatusSchema
+>;
+
+export type UpdateProfilePaymentStatusInput = z.infer<
+  typeof updateProfilePaymentStatusSchema
 >;
 
 /**
