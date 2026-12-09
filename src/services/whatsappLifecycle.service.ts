@@ -2427,17 +2427,27 @@ export class WhatsAppLifecycleService {
 
   /** Finds or creates the users row for a WhatsApp-led phone identity. */
   async ensureUser(phoneE164: string, name?: string): Promise<UserRow> {
+    const variants = phoneLookupVariants(
+      normalizePhoneToE164(phoneE164) ?? normalizeAnyPhoneToE164(phoneE164) ?? phoneE164,
+    );
     const { data: existing, error: findError } = await supabase
       .from('users')
       .select('id, full_name, email, phone, whatsapp_number')
-      .eq('phone', phoneE164)
-      .maybeSingle();
+      .in('phone', variants)
+      .limit(1);
 
     if (findError) {
       throw new HttpError(500, `Failed to look up user: ${findError.message}`);
     }
 
-    if (existing) return existing as UserRow;
+    if (existing?.[0]) return existing[0] as UserRow;
+
+    const { data: byWhatsapp } = await supabase
+      .from('users')
+      .select('id, full_name, email, phone, whatsapp_number')
+      .in('whatsapp_number', variants)
+      .limit(1);
+    if (byWhatsapp?.[0]) return byWhatsapp[0] as UserRow;
 
     const email = syntheticEmail(phoneE164);
     const password = randomUUID();

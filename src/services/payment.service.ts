@@ -489,6 +489,16 @@ export class PaymentService {
       } catch (err) {
         console.error('[paystack-webhook] standalone fulfillment failed:', err);
       }
+
+      try {
+        await coRentingConnectionService.grantCreditsForPaidUser({
+          phones: [txn.user_phone],
+          reference,
+          paidAt: now,
+        });
+      } catch (err) {
+        console.error('[paystack-webhook] co-renting entitlement grant failed:', err);
+      }
       return { handled: true };
     }
 
