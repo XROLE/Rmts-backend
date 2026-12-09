@@ -10,9 +10,11 @@ import { whatsappService } from './whatsapp.service.js';
 import { sidoBotService } from './sidoBot.service.js';
 import { whatsappLifecycleService } from './whatsappLifecycle.service.js';
 import { paystackService } from './paystack.service.js';
+import { paymentEntitlementService } from './paymentEntitlement.service.js';
 
 const FEE_AMOUNT_NGN = Number(process.env.CORENTING_MATCHING_FEE_NGN ?? 2750);
 const CREDIT_TOTAL = 7;
+const PAYMENT_LINK_RESEND_WINDOW_MS = 5 * 60 * 1000;
 const PROCEED_PREFIX = 'CORENT_PROCEED_';
 const DECLINE_PREFIX = 'CORENT_DECLINE_';
 const ACCEPT_PREFIX = 'CORENT_ACCEPT_';
@@ -74,6 +76,7 @@ interface RequestRow {
   status: string;
   credits_deducted: boolean;
   credit_refunded: boolean;
+  updated_at: string;
 }
 
 interface UserRow {
@@ -81,6 +84,16 @@ interface UserRow {
   full_name: string | null;
   email: string | null;
   phone: string | null;
+}
+
+function phoneVariants(phones: Array<string | null | undefined>): string[] {
+  const variants: string[] = [];
+  for (const phone of phones) {
+    if (!phone) continue;
+    const normalized = normalizeAnyPhoneToE164(phone) ?? phone;
+    variants.push(...phoneLookupVariants(normalized));
+  }
+  return [...new Set(variants)];
 }
 
 function firstName(name?: string | null): string {
@@ -172,7 +185,11 @@ class CoRentingConnectionService {
 
       const userId = await this.resolveUserId(phoneE164, requester, name);
       const request = await this.upsertRequest(userId, requester.id, target.id, target.full_name);
-      const credit = await this.getCredits(userId);
+      const credit = await this.ensurePaidCredits(
+        userId,
+        [phoneE164, requester.phone_number],
+        requester.id,
+      );
       const remaining = credit?.paid_at ? credit.credits_remaining : 0;
 
       await this.sendExplanation(
@@ -232,79 +249,55 @@ class CoRentingConnectionService {
       console.warn('[corenting] no connection request for payment reference:', reference);
       return;
     }
-    if (request.state !== 'awaiting_payment') {
+    const existingCredits = await this.getCredits(request.requester_user_id);
+    if (
+      request.credits_deducted &&
+      (existingCredits?.payment_reference === reference || request.state !== 'awaiting_payment')
+    ) {
       console.log('[corenting] matching fee already fulfilled for request:', request.id);
       return;
     }
 
-    const { data: existingData } = await supabase
-      .from('co_renting_match_credits')
-      .select('*')
-      .eq('user_id', request.requester_user_id)
-      .maybeSingle();
-    const existing = existingData as CreditRow | null;
     const now = new Date().toISOString();
+    const credit = await this.grantCreditsForPaidUser({
+      userId: request.requester_user_id,
+      reference,
+      paidAt: now,
+    });
+    if (!credit) {
+      throw new Error('Could not resolve the requester user for co-renting credits');
+    }
 
-    let creditId: string;
-
-    if (existing) {
-      const { data: updated, error } = await supabase
+    let remaining = credit.credits_remaining;
+    if (!request.credits_deducted) {
+      remaining = Math.max(0, credit.credits_remaining - 1);
+      const { error: spendError } = await supabase
         .from('co_renting_match_credits')
         .update({
-          credits_total: CREDIT_TOTAL,
-          credits_remaining: CREDIT_TOTAL,
-          matches_used: 0,
-          payment_reference: reference,
-          paid_at: now,
+          credits_remaining: remaining,
+          matches_used: credit.matches_used + 1,
           updated_at: now,
         })
-        .eq('id', existing.id)
-        .select('id')
-        .single();
-      if (error || !updated) {
-        throw new Error(`Failed to credit co-renting matches: ${error?.message ?? 'no row'}`);
+        .eq('id', credit.id);
+      if (spendError) {
+        throw new Error(`Failed to spend co-renting match credit: ${spendError.message}`);
       }
-      creditId = updated.id as string;
-    } else {
-      const { data: inserted, error } = await supabase
-        .from('co_renting_match_credits')
-        .insert({
-          user_id: request.requester_user_id,
-          credits_total: CREDIT_TOTAL,
-          credits_remaining: CREDIT_TOTAL,
-          matches_used: 0,
-          payment_reference: reference,
-          paid_at: now,
+    }
+
+    if (request.state === 'awaiting_payment' || request.state === 'awaiting_requester_decision') {
+      const { error: requestError } = await supabase
+        .from('co_renting_connection_requests')
+        .update({
+          state: 'pending_target_approval',
+          status: 'pending_target_approval',
+          credits_deducted: true,
+          updated_at: now,
         })
-        .select('id')
-        .single();
-      if (error || !inserted) {
-        throw new Error(`Failed to create co-renting credits: ${error?.message ?? 'no row'}`);
+        .eq('id', request.id)
+        .in('state', ['awaiting_payment', 'awaiting_requester_decision']);
+      if (requestError) {
+        throw new Error(`Failed to update connection request: ${requestError.message}`);
       }
-      creditId = inserted.id as string;
-    }
-
-    const remaining = CREDIT_TOTAL - 1;
-    const { error: spendError } = await supabase
-      .from('co_renting_match_credits')
-      .update({ credits_remaining: remaining, matches_used: 1, updated_at: now })
-      .eq('id', creditId);
-    if (spendError) {
-      throw new Error(`Failed to spend co-renting match credit: ${spendError.message}`);
-    }
-
-    const { error: requestError } = await supabase
-      .from('co_renting_connection_requests')
-      .update({
-        state: 'pending_target_approval',
-        status: 'pending_target_approval',
-        credits_deducted: true,
-        updated_at: now,
-      })
-      .eq('id', request.id)
-      .eq('state', 'awaiting_payment');
-    if (requestError) {
-      throw new Error(`Failed to update connection request: ${requestError.message}`);
     }
 
     const [requester, target] = await Promise.all([
@@ -333,9 +326,11 @@ class CoRentingConnectionService {
     remaining: number,
     hasPaid: boolean,
   ): Promise<void> {
-    const feeStep = hasPaid
+    const feeStep = hasPaid && remaining > 0
       ? `2. You've already paid the one-time ${naira(FEE_AMOUNT_NGN)} Co-Renting Matching Fee — you have ${remaining} of ${CREDIT_TOTAL} matches remaining, so nothing more to pay.`
-      : `2. Complete a one-time Co-Renting Matching Fee of ${naira(FEE_AMOUNT_NGN)} (unlocks up to ${CREDIT_TOTAL} different match connections).`;
+      : hasPaid
+        ? `2. You've used the ${CREDIT_TOTAL} matches included in your payment. A fresh ${naira(FEE_AMOUNT_NGN)} payment unlocks ${CREDIT_TOTAL} more.`
+        : `2. Complete a one-time Co-Renting Matching Fee of ${naira(FEE_AMOUNT_NGN)} (unlocks up to ${CREDIT_TOTAL} different match connections).`;
 
     const body = [
       "Here's how the Co-Renting Hub works before you decide 👇",
@@ -475,9 +470,38 @@ class CoRentingConnectionService {
     }
 
     if (request.state === 'awaiting_payment') {
+      const credit = await this.ensurePaidCredits(
+        userId,
+        [phoneE164, requester.phone_number],
+        requester.id,
+      );
+      if (credit?.paid_at && credit.credits_remaining > 0) {
+        const target = await this.findTarget(targetId);
+        if (target) {
+          await this.consumeCreditAndSend(phoneE164, credit, request, requester, target);
+          return true;
+        }
+      }
+
+      const linkAgeMs = Date.now() - new Date(request.updated_at).getTime();
+      if (request.payment_reference && linkAgeMs > PAYMENT_LINK_RESEND_WINDOW_MS) {
+        const target = await this.findTarget(targetId);
+        if (target) {
+          await this.issuePaymentLink(
+            phoneE164,
+            userId,
+            request,
+            requester,
+            target,
+            request.payment_reference,
+          );
+          return true;
+        }
+      }
+
       await this.reply(
         phoneE164,
-        'Your payment link for this connection has already been sent. Complete that payment and I will forward your request straight away.',
+        'Your payment link for this connection has already been sent. Complete that payment and I will forward your request straight away. If you lost the link, tap “Yes, proceed” again in a few minutes and I’ll send a fresh one.',
       );
       return true;
     }
@@ -491,7 +515,11 @@ class CoRentingConnectionService {
       return true;
     }
 
-    const credit = await this.getCredits(userId);
+    const credit = await this.ensurePaidCredits(
+      userId,
+      [phoneE164, requester.phone_number],
+      requester.id,
+    );
     if (!credit?.paid_at || credit.credits_remaining <= 0) {
       await this.issuePaymentLink(phoneE164, userId, request, requester, target);
       return true;
@@ -507,13 +535,14 @@ class CoRentingConnectionService {
     request: RequestRow,
     requester: ProfileRow,
     target: ProfileRow,
+    existingReference?: string | null,
   ): Promise<void> {
     const user = await this.findUserById(userId);
     if (!user) {
       throw new Error('Requester user account is missing');
     }
 
-    const reference = randomUUID();
+    const reference = existingReference ?? randomUUID();
     const initialized = await paystackService.initializePayment({
       amountKobo: Math.round(FEE_AMOUNT_NGN * 100),
       email: user.email ?? `${phoneE164.replace(/\D/g, '')}@fairnesthousing.com`,
@@ -531,16 +560,18 @@ class CoRentingConnectionService {
     });
 
     const now = new Date().toISOString();
-    const { error: txnError } = await supabase.from('transactions').insert({
-      reference,
-      user_phone: user.phone ?? phoneE164,
-      amount: FEE_AMOUNT_NGN,
-      status: 'PENDING',
-      purpose: 'corenting_matching_fee',
-      created_at: now,
-    });
-    if (txnError) {
-      throw new Error(`Failed to record co-renting fee transaction: ${txnError.message}`);
+    if (!existingReference) {
+      const { error: txnError } = await supabase.from('transactions').insert({
+        reference,
+        user_phone: user.phone ?? phoneE164,
+        amount: FEE_AMOUNT_NGN,
+        status: 'PENDING',
+        purpose: 'corenting_matching_fee',
+        created_at: now,
+      });
+      if (txnError) {
+        throw new Error(`Failed to record co-renting fee transaction: ${txnError.message}`);
+      }
     }
 
     const { error: requestError } = await supabase
@@ -847,23 +878,42 @@ class CoRentingConnectionService {
   }
 
   private async resolveUserId(phoneE164: string, profile: ProfileRow, name?: string): Promise<string> {
+    let userId: string | null = null;
+
     if (profile.user_id) {
       const user = await this.findUserById(profile.user_id);
-      if (user) return user.id;
+      if (user) userId = user.id;
     }
 
-    const { data: byPhone } = await supabase
-      .from('users')
-      .select('id')
-      .in('phone', phoneLookupVariants(phoneE164))
-      .maybeSingle();
-    if (byPhone) return byPhone.id as string;
+    if (!userId) {
+      const { data } = await supabase
+        .from('users')
+        .select('id')
+        .in('phone', phoneVariants([phoneE164]))
+        .limit(1);
+      userId = (data?.[0]?.id as string | undefined) ?? null;
+    }
 
-    const created = await whatsappLifecycleService.ensureUser(
-      phoneE164,
-      profile.full_name || name || 'Friend',
-    );
-    return created.id;
+    if (!userId) {
+      const created = await whatsappLifecycleService.ensureUser(
+        phoneE164,
+        profile.full_name || name || 'Friend',
+      );
+      userId = created.id;
+    }
+
+    if (!profile.user_id) {
+      const { error } = await supabase
+        .from('roommate_profiles')
+        .update({ user_id: userId })
+        .eq('id', profile.id)
+        .is('user_id', null);
+      if (error) {
+        console.error('[corenting] failed to link profile to user:', error.message);
+      }
+    }
+
+    return userId;
   }
 
   private async getCredits(userId: string): Promise<CreditRow | null> {
@@ -876,6 +926,108 @@ class CoRentingConnectionService {
       throw new Error(`Failed to look up co-renting credits: ${error.message}`);
     }
     return (data as CreditRow | null) ?? null;
+  }
+
+  private async ensurePaidCredits(
+    userId: string,
+    phones: Array<string | null>,
+    profileId: string,
+  ): Promise<CreditRow | null> {
+    const credit = await this.getCredits(userId);
+    if (credit?.paid_at) return credit;
+
+    const entitlement = await paymentEntitlementService.find({
+      userId,
+      phones,
+      profileId,
+    });
+    if (!entitlement.paid) return credit;
+
+    return this.grantCreditsForPaidUser({
+      userId,
+      phones,
+      reference: entitlement.reference,
+      paidAt: entitlement.paidAt,
+    });
+  }
+
+  /**
+   * Gives a user co-renting credits when they have already paid the shared
+   * ₦2,750 matching fee, regardless of which fee link they used. Safe to call
+   * repeatedly: existing paid credits are left untouched.
+   */
+  async grantCreditsForPaidUser(input: {
+    userId?: string | null;
+    phones?: Array<string | null | undefined>;
+    reference?: string | null;
+    paidAt?: string | null;
+  }): Promise<CreditRow | null> {
+    let userId = input.userId ?? null;
+    if (!userId) {
+      const variants = phoneVariants(input.phones ?? []);
+      if (variants.length > 0) {
+        const { data } = await supabase
+          .from('users')
+          .select('id')
+          .in('phone', variants)
+          .limit(1);
+        userId = (data?.[0]?.id as string | undefined) ?? null;
+        if (!userId) {
+          const { data: byWhatsapp } = await supabase
+            .from('users')
+            .select('id')
+            .in('whatsapp_number', variants)
+            .limit(1);
+          userId = (byWhatsapp?.[0]?.id as string | undefined) ?? null;
+        }
+      }
+    }
+    if (!userId) return null;
+
+    const existing = await this.getCredits(userId);
+    const now = new Date().toISOString();
+    const paidAt = input.paidAt ?? now;
+
+    if (existing?.paid_at) return existing;
+
+    if (existing) {
+      const { data, error } = await supabase
+        .from('co_renting_match_credits')
+        .update({
+          paid_at: paidAt,
+          payment_reference: input.reference ?? existing.payment_reference,
+          credits_remaining: Math.max(0, CREDIT_TOTAL - existing.matches_used),
+          updated_at: now,
+        })
+        .eq('id', existing.id)
+        .select('*')
+        .single();
+      if (error || !data) {
+        throw new Error(`Failed to activate co-renting credits: ${error?.message ?? 'no row'}`);
+      }
+      return data as CreditRow;
+    }
+
+    const { data, error } = await supabase
+      .from('co_renting_match_credits')
+      .insert({
+        user_id: userId,
+        credits_total: CREDIT_TOTAL,
+        credits_remaining: CREDIT_TOTAL,
+        matches_used: 0,
+        payment_reference: input.reference ?? null,
+        paid_at: paidAt,
+      })
+      .select('*')
+      .single();
+    if (error || !data) {
+      if (error?.code === '23505') {
+        const raced = await this.getCredits(userId);
+        if (raced) return raced;
+      }
+      throw new Error(`Failed to create co-renting credits: ${error?.message ?? 'no row'}`);
+    }
+    return data as CreditRow;
   }
 
   private async loadRequest(id: string): Promise<RequestRow | null> {
