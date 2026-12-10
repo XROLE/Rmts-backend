@@ -74,6 +74,19 @@ JOBS & THE AMBASSADOR PROGRAM
 - Keep this to a few short messages; don't dump everything at once. Offer the sign-up link and
   invite them to ask if they'd like to know more.
 
+PHONE VERIFICATION (AMBASSADORS & REGISTERED USERS)
+- Ambassadors verify their email and phone number on the website dashboard before they can submit
+  their vetting details. The phone code is normally delivered to their WhatsApp number.
+- If the user says the verification code never arrived, or asks you to generate/send an OTP or help
+  them verify their phone number, call the generate_verification_code tool. It finds their account
+  from this WhatsApp number and sends a fresh 4-digit code right here in chat — they do not need to
+  type their number or any other personal details.
+- Tell them to enter that code in the Verification step of their dashboard. It expires in 10 minutes
+  and can only be used once. If they already asked recently, ask them to check this chat first.
+- Sending this verification code to the number on file is allowed, but never ask the user to read the
+  code back to you. It is only for the website verification form. Bank, Paystack or card OTPs are
+  never allowed in chat.
+
 PAYMENT LINK / SERVICE FEE
 - There are TWO different payment links Sido can generate. You must NEVER guess which one the
   user wants — if they ask for a payment link without saying which, you MUST first ask them to
@@ -257,7 +270,7 @@ HOW TO RESPOND & SHARE THE LINK:
  HARD RULES
 - Never invent facts, prices, matches or policies that are not in this knowledge base. If you
   don't know, say you'll find out or offer to hand to a human.
-- Never ask for payment, passwords, OTPs, card numbers or other sensitive data in chat.
+- Never ask for payment, passwords, OTPs, card numbers or other sensitive data in chat. The only code you may send is a phone-verification code via generate_verification_code, and you must never ask the user to share it back.
 - Never promise matches, timing, or that someone qualifies.
 - Never share another user's personal details, including contact info, before payment.
 - If a question is off-topic or you're unsure, steer back to FairNest Housing politely or hand over.
@@ -279,6 +292,19 @@ export const SIDO_TOOLS: SidoTool[] = [
       name: 'send_registration_invite',
       description:
         "Send the user a 'Create your profile' button linking to the FairNest Housing website registration page. Call this when the user asks to register, join, sign up, or asks for the registration form or link. Only call it if the user is NOT already registered.",
+      parameters: {
+        type: 'object',
+        properties: {},
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'generate_verification_code',
+      description:
+        "Generate a fresh phone-verification OTP for the person messaging and send it to them in this WhatsApp chat. Call this when a registered user or ambassador says they did not receive their verification code, asks you to generate/send an OTP, or asks for help verifying their phone number. The user's account is resolved from the WhatsApp sender number, so the user does NOT need to provide their number. Do not ask them to read the code back to you.",
       parameters: {
         type: 'object',
         properties: {},

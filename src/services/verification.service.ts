@@ -45,24 +45,14 @@ export class VerificationService {
     return `${prefix}***${tail}`;
   }
 
-  /**
-   * Stores the OTP issued for the user's contact on the given channel.
-   *
-   * Email OTPs are randomly generated and delivered via Resend; WhatsApp OTPs
-   * are randomly generated and delivered via the approved
-   * fairnest_housing_auth_otp message template on the Meta WhatsApp Business
-   * Cloud API. The email code is never returned in the API response; the
-   * WhatsApp code is still echoed back (existing mock behaviour kept).
-   */
-  async initiate(userId: string, { channel }: InitiateVerificationInput) {
+  private async issueCode(
+    userId: string,
+    channel: VerificationChannel,
+  ): Promise<{ code: string; expiresAt: string; target: string }> {
     const target = await this.getTarget(userId, channel);
-
-    const isEmail = channel === 'email';
     const code = randomInt(0, 10000).toString().padStart(4, '0');
     const expiresAt = new Date(Date.now() + OTP_TTL_SECONDS * 1000).toISOString();
 
-    // Invalidate any previously issued, un-consumed codes for this channel so
-    // only the most recent code is valid.
     const { error: invalidateError } = await supabase
       .from('verification_codes')
       .update({ consumed_at: expiresAt })
@@ -92,6 +82,65 @@ export class VerificationService {
       );
     }
 
+    return { code, expiresAt, target };
+  }
+
+  private async deliverWhatsappCode(userId: string, target: string, code: string) {
+    const phoneE164 = normalizePhoneToE164(target) ?? normalizeAnyPhoneToE164(target);
+    if (!phoneE164) {
+      throw new HttpError(400, 'A valid phone number is required.');
+    }
+    try {
+      await whatsappService.sendTemplate({
+        to: phoneE164,
+        name: OTP_TEMPLATE_NAME,
+        language: OTP_TEMPLATE_LANG,
+        bodyParams: [code],
+        urlButtons: [{ index: 0, url: code }],
+      });
+    } catch (err) {
+      await this.failDelivery(userId, 'whatsapp');
+      throw new HttpError(
+        500,
+        `Failed to send WhatsApp verification code: ${err instanceof Error ? err.message : err}`,
+      );
+    }
+  }
+
+  async issueWhatsappCode(
+    userId: string,
+    deliverVia?: (code: string) => Promise<void>,
+  ): Promise<{ code: string; expiresAt: string; target: string }> {
+    const issued = await this.issueCode(userId, 'whatsapp');
+    if (deliverVia) {
+      try {
+        await deliverVia(issued.code);
+      } catch (err) {
+        await this.failDelivery(userId, 'whatsapp');
+        throw new HttpError(
+          500,
+          `Failed to deliver verification code: ${err instanceof Error ? err.message : err}`,
+        );
+      }
+    } else {
+      await this.deliverWhatsappCode(userId, issued.target, issued.code);
+    }
+    return issued;
+  }
+
+  /**
+   * Stores the OTP issued for the user's contact on the given channel.
+   *
+   * Email OTPs are randomly generated and delivered via Resend; WhatsApp OTPs
+   * are randomly generated and delivered via the approved
+   * fairnest_housing_auth_otp message template on the Meta WhatsApp Business
+   * Cloud API. The email code is never returned in the API response; the
+   * WhatsApp code is still echoed back (existing mock behaviour kept).
+   */
+  async initiate(userId: string, { channel }: InitiateVerificationInput) {
+    const isEmail = channel === 'email';
+    const { code, expiresAt, target } = await this.issueCode(userId, channel);
+
     if (isEmail) {
       try {
         await emailService.sendVerificationCode({ to: target, code });
@@ -103,25 +152,7 @@ export class VerificationService {
         );
       }
     } else {
-      const phoneE164 = normalizePhoneToE164(target) ?? normalizeAnyPhoneToE164(target);
-      if (!phoneE164) {
-        throw new HttpError(400, 'A valid phone number is required.');
-      }
-      try {
-        await whatsappService.sendTemplate({
-          to: phoneE164,
-          name: OTP_TEMPLATE_NAME,
-          language: OTP_TEMPLATE_LANG,
-          bodyParams: [code],
-          urlButtons: [{ index: 0, url: code }],
-        });
-      } catch (err) {
-        await this.failDelivery(userId, channel);
-        throw new HttpError(
-          500,
-          `Failed to send WhatsApp verification code: ${err instanceof Error ? err.message : err}`,
-        );
-      }
+      await this.deliverWhatsappCode(userId, target, code);
     }
 
     const response: {

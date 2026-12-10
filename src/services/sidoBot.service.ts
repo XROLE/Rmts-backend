@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { HttpError } from '../middleware/errorHandler.js';
 import { supabase } from '../config/supabase.js';
 import { whatsappService } from './whatsapp.service.js';
+import { verificationService } from './verification.service.js';
 import { whatsappLifecycleService, MATCH_PAYMENT_AMOUNT_NGN, naira } from './whatsappLifecycle.service.js';
 import { emailService } from './email.service.js';
 import { SIDO_SYSTEM_PROMPT, SIDO_TOOLS } from '../knowledge/sido.js';
@@ -24,6 +25,8 @@ const SIDO_HANDOVER_PAUSE_BOT = process.env.SIDO_HANDOVER_PAUSE_BOT === 'true';
 /** Stale handovers auto-resume the bot after this window. */
 const SIDO_HANDOVER_AUTO_RESUME_MS =
   Number(process.env.SIDO_HANDOVER_AUTO_RESUME_HOURS ?? 24) * 60 * 60 * 1000;
+const OTP_RESEND_COOLDOWN_MS =
+  Number(process.env.SIDO_OTP_RESEND_COOLDOWN_SECONDS ?? 30) * 1000;
 
 /** Templates Sido uses to tell a user their profile status changed (admin action). */
 const PROFILE_PAUSED_TEMPLATE_NAME =
@@ -79,6 +82,13 @@ interface CoRentingProfileRef {
   fullName: string | null;
 }
 
+interface RegisteredAccount {
+  id: string;
+  full_name: string | null;
+  role: string;
+  whatsapp_verified: boolean;
+}
+
 /**
  * Sido — Roommates NG's WhatsApp AI assistant.
  *
@@ -129,7 +139,13 @@ export class SidoBotService {
 
     const history = await this.loadHistory(phoneE164, SIDO_MAX_HISTORY);
     const profile = await this.findProfileByPhone(phoneE164);
-    const registered = profile !== null;
+    let account: RegisteredAccount | null = null;
+    try {
+      account = await this.findAccountByPhone(phoneE164);
+    } catch (err) {
+      console.error('[sido] failed to look up account:', err);
+    }
+    const registered = profile !== null || account !== null;
     const coRentingProfile = profile
       ? { id: profile.id, fullName: profile.full_name }
       : null;
@@ -154,7 +170,7 @@ export class SidoBotService {
 
     let reply: string;
     try {
-      reply = await this.complete(phoneE164, name, registered, history, coRentingProfile);
+      reply = await this.complete(phoneE164, name, registered, history, coRentingProfile, account);
     } catch (err) {
       console.error('[sido] LLM call failed:', err);
       reply =
@@ -209,12 +225,13 @@ export class SidoBotService {
     registered: boolean,
     history: HistoryMessage[],
     coRentingProfile: CoRentingProfileRef | null,
+    account: RegisteredAccount | null,
   ): Promise<string> {
     if (!OPENAI_API_KEY) {
       throw new Error('OPENAI_API_KEY is not configured');
     }
 
-    const system = this.buildSystemPrompt(name, registered, coRentingProfile);
+    const system = this.buildSystemPrompt(name, registered, coRentingProfile, account);
 
     const res = await fetch(`${OPENAI_BASE_URL}/chat/completions`, {
       method: 'POST',
@@ -264,10 +281,13 @@ export class SidoBotService {
     name: string,
     registered: boolean,
     coRentingProfile: CoRentingProfileRef | null,
+    account: RegisteredAccount | null,
   ): string {
-    const status = registered
+    const status = coRentingProfile
       ? '- The user is already registered (a roommate profile exists). Do not push registration; reassure them their profile is active and they will be notified on WhatsApp when a match is found.'
-      : "- The user is NOT registered yet. If they ask about joining or want the registration form, use the send_registration_invite tool.";
+      : account
+        ? "- The user has a FairNest account linked to this WhatsApp number but no roommate-matching profile. Do not push the registration CTA. Help with their account, ambassador onboarding, or verification instead."
+        : "- The user is NOT registered yet. If they ask about joining or want the registration form, use the send_registration_invite tool.";
 
     const baseUrl = getSiteBaseUrl();
     const coRentingHubUrl = coRentingProfile
@@ -280,6 +300,7 @@ export class SidoBotService {
 CURRENT USER CONTEXT
 - User's name (from WhatsApp profile): ${name || 'unknown'}
 - Registration status: ${registered ? 'registered' : 'not registered'}
+- FairNest account on this number: ${account ? `yes (role: ${account.role}, phone verified: ${account.whatsapp_verified})` : 'no'}
 ${status}`;
   }
 
@@ -302,6 +323,10 @@ ${status}`;
         console.error('[sido] failed to send registration link:', err);
         return "Sorry, I couldn't send the registration link just now 🙈 Please try again in a moment, or type 'talk to human' if you'd like a person to help you.";
       }
+    }
+
+    if (toolName === 'generate_verification_code') {
+      return this.generateVerificationCode(phoneE164);
     }
 
     if (toolName === 'send_update_request_link') {
@@ -406,6 +431,46 @@ ${status}`;
       header: 'Create your profile 🏠',
       body: 'Set up your Roommates NG profile on the website — it takes under 2 minutes.',
     });
+  }
+
+  private async generateVerificationCode(phoneE164: string): Promise<string> {
+    const account = await this.findAccountByPhone(phoneE164);
+    if (!account) {
+      return "I couldn't find a FairNest account linked to this WhatsApp number, so I can't generate a verification code yet. If your account uses another number, let me know — or type 'talk to human' for help.";
+    }
+
+    const { data: latest, error: lookupError } = await supabase
+      .from('verification_codes')
+      .select('created_at')
+      .eq('user_id', account.id)
+      .eq('channel', 'whatsapp')
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (lookupError) {
+      throw new HttpError(500, `Failed to check verification code: ${lookupError.message}`);
+    }
+    if (latest && Date.now() - new Date(latest.created_at).getTime() < OTP_RESEND_COOLDOWN_MS) {
+      return "I just sent you a verification code — please check this chat first 🙏 If it didn't arrive, try again in a few seconds.";
+    }
+
+    try {
+      await verificationService.issueWhatsappCode(account.id, async (code) => {
+        await whatsappService.sendText(
+          phoneE164,
+          `Your FairNest verification code is *${code}* 👆\n\nEnter it on your dashboard to verify your phone number. It expires in 10 minutes — please don't share it with anyone.`,
+        );
+      });
+    } catch (err) {
+      console.error('[sido] failed to generate verification code:', err);
+      if (err instanceof HttpError && err.statusCode === 409) {
+        return "There's no phone number on your account yet. Please add one in your dashboard, then ask me again.";
+      }
+      return "Sorry, I couldn't generate your verification code just now 🙈 Please try again in a moment, or type 'talk to human' for help.";
+    }
+
+    return "I've sent your verification code on WhatsApp 👆 Enter it on your dashboard to verify your phone number. It expires in 10 minutes.";
   }
 
   private async sendLinkCta(
@@ -655,6 +720,39 @@ ${status}`;
       throw new HttpError(500, `Failed to look up existing profile: ${error.message}`);
     }
     return (data as { id: string; status: string; full_name: string | null } | null) ?? null;
+  }
+
+  private async findAccountByPhone(phoneE164: string): Promise<RegisteredAccount | null> {
+    const variants = phoneLookupVariants(phoneE164);
+    const columns = 'id, full_name, role, whatsapp_verified';
+
+    const byWhatsapp = await supabase
+      .from('users')
+      .select(columns)
+      .in('whatsapp_number', variants)
+      .eq('is_active', true)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (byWhatsapp.error) {
+      throw new HttpError(500, `Failed to look up account: ${byWhatsapp.error.message}`);
+    }
+    if (byWhatsapp.data) return byWhatsapp.data as RegisteredAccount;
+
+    const byPhone = await supabase
+      .from('users')
+      .select(columns)
+      .in('phone', variants)
+      .eq('is_active', true)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (byPhone.error) {
+      throw new HttpError(500, `Failed to look up account: ${byPhone.error.message}`);
+    }
+    return (byPhone.data as RegisteredAccount | null) ?? null;
   }
 
   /**

@@ -76,6 +76,9 @@ interface RequestRow {
   status: string;
   credits_deducted: boolean;
   credit_refunded: boolean;
+  target_notified_at: string | null;
+  target_outreach_attempts: number;
+  target_outreach_error: string | null;
   updated_at: string;
 }
 
@@ -116,6 +119,11 @@ function humanizeLabel(value?: string | null): string {
     regular_smoker: 'Regular smoker',
   };
   return map[value] ?? value.charAt(0).toUpperCase() + value.slice(1);
+}
+
+function templateParam(value?: string | null): string {
+  const text = (value ?? '').trim();
+  return (text || 'Not specified').slice(0, 1024);
 }
 
 function budgetLabel(min: number | string | null, max: number | string | null): string {
@@ -288,8 +296,7 @@ class CoRentingConnectionService {
       const { error: requestError } = await supabase
         .from('co_renting_connection_requests')
         .update({
-          state: 'pending_target_approval',
-          status: 'pending_target_approval',
+          state: 'awaiting_target_outreach',
           credits_deducted: true,
           updated_at: now,
         })
@@ -313,11 +320,14 @@ class CoRentingConnectionService {
       throw new Error('Requester has no valid WhatsApp phone');
     }
 
+    const delivered = await this.sendTargetOutreach(request.id);
+    const paymentNote = `Payment confirmed — your one-time ${naira(FEE_AMOUNT_NGN)} Co-Renting Matching Fee unlocked up to ${CREDIT_TOTAL} matches. You have ${remaining} of ${CREDIT_TOTAL} matches remaining.`;
     await this.reply(
       requesterPhone,
-      `Payment confirmed — your one-time ${naira(FEE_AMOUNT_NGN)} Co-Renting Matching Fee unlocked up to ${CREDIT_TOTAL} matches. Your request to connect with ${firstName(target.full_name)} has been sent! You have ${remaining} of ${CREDIT_TOTAL} matches remaining.`,
+      delivered
+        ? `${paymentNote} Your request to connect with ${firstName(target.full_name)} has been sent!`
+        : `${paymentNote} I couldn't notify ${firstName(target.full_name)} just now, but your request is saved. Tap “Yes, proceed” again in a moment and I'll retry.`,
     );
-    await this.sendTargetOutreach(request.id);
   }
 
   private async sendExplanation(
@@ -418,16 +428,16 @@ class CoRentingConnectionService {
       'No bio was provided yet — ask about their lifestyle before agreeing to live together.';
 
     return [
-      firstName(recipient.full_name),
-      other.preferred_locations?.[0] ?? '',
-      other.state ?? '',
-      budgetLabel(other.budget_min, other.budget_max),
-      humanizeLabel(other.gender),
-      other.age_range ?? '',
-      humanizeLabel(other.occupation),
-      other.religion ?? '',
-      humanizeLabel(other.smoking_habit),
-      lifestyle ? `${bio} — ${lifestyle}` : bio,
+      templateParam(firstName(recipient.full_name)),
+      templateParam(other.preferred_locations?.[0]),
+      templateParam(other.state),
+      templateParam(budgetLabel(other.budget_min, other.budget_max)),
+      templateParam(humanizeLabel(other.gender)),
+      templateParam(other.age_range),
+      templateParam(humanizeLabel(other.occupation)),
+      templateParam(other.religion),
+      templateParam(humanizeLabel(other.smoking_habit)),
+      templateParam(lifestyle ? `${bio} — ${lifestyle}` : bio),
     ];
   }
 
@@ -447,7 +457,12 @@ class CoRentingConnectionService {
       .select('*')
       .eq('requester_user_id', userId)
       .eq('target_profile_id', targetId)
-      .in('state', ['awaiting_requester_decision', 'awaiting_payment', 'pending_target_approval'])
+      .in('state', [
+        'awaiting_requester_decision',
+        'awaiting_payment',
+        'awaiting_target_outreach',
+        'pending_target_approval',
+      ])
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -461,7 +476,22 @@ class CoRentingConnectionService {
       return true;
     }
 
-    if (request.state === 'pending_target_approval') {
+    if (request.state === 'pending_target_approval' || request.state === 'awaiting_target_outreach') {
+      if (!request.target_notified_at) {
+        await this.reply(
+          phoneE164,
+          `Let me retry notifying ${firstName(request.target_name)} now.`,
+        );
+        const delivered = await this.sendTargetOutreach(request.id);
+        await this.reply(
+          phoneE164,
+          delivered
+            ? `Done — ${firstName(request.target_name)} has been notified. I'll introduce you both as soon as they accept.`
+            : `I still couldn't notify ${firstName(request.target_name)}. Your request is saved — try again in a moment, or type “talk to human” if it keeps failing.`,
+        );
+        return true;
+      }
+
       await this.reply(
         phoneE164,
         "Your connection request has already been sent — I'm just waiting for them to confirm. I'll introduce you both as soon as they accept.",
@@ -619,8 +649,7 @@ class CoRentingConnectionService {
     const { error: requestError } = await supabase
       .from('co_renting_connection_requests')
       .update({
-        state: 'pending_target_approval',
-        status: 'pending_target_approval',
+        state: 'awaiting_target_outreach',
         credits_deducted: true,
         updated_at: now,
       })
@@ -629,40 +658,82 @@ class CoRentingConnectionService {
       throw new Error(`Failed to update connection request: ${requestError.message}`);
     }
 
+    const delivered = await this.sendTargetOutreach(request.id);
     await this.reply(
       phoneE164,
-      `Your request to connect with ${firstName(target.full_name)} has been sent! You have ${remaining} of ${CREDIT_TOTAL} matches remaining.`,
+      delivered
+        ? `Your request to connect with ${firstName(target.full_name)} has been sent! You have ${remaining} of ${CREDIT_TOTAL} matches remaining.`
+        : `I've saved your request to connect with ${firstName(target.full_name)}, but I couldn't notify them just now. Tap “Yes, proceed” again in a moment and I'll retry — you have ${remaining} of ${CREDIT_TOTAL} matches remaining.`,
     );
-    await this.sendTargetOutreach(request.id);
   }
 
-  private async sendTargetOutreach(requestId: string): Promise<void> {
+  private async sendTargetOutreach(requestId: string): Promise<boolean> {
     const request = await this.loadRequest(requestId);
-    if (!request || request.state !== 'pending_target_approval') {
+    if (!request || (request.state !== 'awaiting_target_outreach' && request.state !== 'pending_target_approval')) {
       console.warn('[corenting] target outreach skipped for request:', requestId);
-      return;
+      return false;
     }
+    if (request.target_notified_at) return true;
 
-    const [requester, target] = await Promise.all([
-      this.findProfileById(request.requester_profile_id),
-      this.findProfileById(request.target_profile_id),
-    ]);
-    if (!requester || !target) {
-      throw new Error('Connection request profiles are missing');
+    const attemptedAt = new Date().toISOString();
+    await supabase
+      .from('co_renting_connection_requests')
+      .update({
+        target_outreach_attempts: (request.target_outreach_attempts ?? 0) + 1,
+        target_outreach_error: null,
+        updated_at: attemptedAt,
+      })
+      .eq('id', requestId);
+
+    try {
+      const [requester, target] = await Promise.all([
+        this.findProfileById(request.requester_profile_id),
+        this.findProfileById(request.target_profile_id),
+      ]);
+      if (!requester || !target) {
+        throw new Error('Connection request profiles are missing');
+      }
+
+      const targetPhone = this.profilePhone(target);
+      if (!targetPhone) {
+        throw new Error('Target co-renter has no valid WhatsApp phone');
+      }
+
+      await this.sendChoiceButtons(
+        targetPhone,
+        target,
+        requester,
+        `${ACCEPT_PREFIX}${request.id}`,
+        `${REJECT_PREFIX}${request.id}`,
+      );
+
+      const { error } = await supabase
+        .from('co_renting_connection_requests')
+        .update({
+          state: 'pending_target_approval',
+          status: 'pending_target_approval',
+          target_notified_at: new Date().toISOString(),
+          target_outreach_error: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', requestId);
+      if (error) {
+        throw new Error(`Failed to record target notification: ${error.message}`);
+      }
+      return true;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error('[corenting] target outreach failed:', err);
+      await supabase
+        .from('co_renting_connection_requests')
+        .update({
+          state: 'awaiting_target_outreach',
+          target_outreach_error: message.slice(0, 500),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', requestId);
+      return false;
     }
-
-    const targetPhone = this.profilePhone(target);
-    if (!targetPhone) {
-      throw new Error('Target co-renter has no valid WhatsApp phone');
-    }
-
-    await this.sendChoiceButtons(
-      targetPhone,
-      target,
-      requester,
-      `${ACCEPT_PREFIX}${request.id}`,
-      `${REJECT_PREFIX}${request.id}`,
-    );
   }
 
   private async handleDecline(phoneE164: string, targetId: string): Promise<boolean> {
@@ -674,12 +745,12 @@ class CoRentingConnectionService {
         .update({ state: 'declined_by_requester', status: 'declined_by_requester', updated_at: new Date().toISOString() })
         .eq('requester_user_id', userId)
         .eq('target_profile_id', targetId)
-        .in('state', ['awaiting_requester_decision', 'awaiting_payment']);
+        .in('state', ['awaiting_requester_decision', 'awaiting_payment', 'awaiting_target_outreach']);
     }
 
     await this.reply(
       phoneE164,
-      "No problem — I haven't contacted them, so no action was taken. Reach back out whenever you're ready and I'll pick this up.",
+      "No problem — I've stopped this connection request. Reach back out whenever you're ready and I'll pick this up.",
     );
     return true;
   }
@@ -1053,7 +1124,12 @@ class CoRentingConnectionService {
       .select('*')
       .eq('requester_user_id', userId)
       .eq('target_profile_id', targetProfileId)
-      .in('state', ['awaiting_requester_decision', 'awaiting_payment', 'pending_target_approval'])
+      .in('state', [
+        'awaiting_requester_decision',
+        'awaiting_payment',
+        'awaiting_target_outreach',
+        'pending_target_approval',
+      ])
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle();
