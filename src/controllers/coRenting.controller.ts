@@ -34,7 +34,12 @@ export const setCoRentingInterest = asyncHandler(
  */
 export const getCoRenters = asyncHandler(
   async (req: CoRenterAccessRequest, res: Response) => {
-    const filters = req.query as unknown as GetCoRentersInput;
+    const raw = req.query as unknown as GetCoRentersInput;
+    const filters: GetCoRentersInput = {
+      ...raw,
+      limit: Number(raw.limit ?? 20),
+      offset: Number(raw.offset ?? 0),
+    };
     const viewer = req.coRenting?.profileId
       ? await coRentingService.getViewerProfile(req.coRenting.profileId)
       : null;

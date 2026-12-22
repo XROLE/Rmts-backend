@@ -3,6 +3,7 @@ import { HttpError } from '../middleware/errorHandler.js';
 import { scoreCoRenter, toCoRentingMatchable } from './coRentingMatchScore.js';
 import type { CoRentingMatchBreakdown } from './coRentingMatchScore.js';
 import type {
+  CoRenterSort,
   CoRentingMatchingStatus,
   GetCoRentersInput,
   SetCoRentingInterestInput,
@@ -14,6 +15,7 @@ const CO_RENTING_SELECT =
 interface CoRenterRow extends Record<string, unknown> {
   id: string;
   created_at: string;
+  payment_status: string;
   matchScore?: number;
   matchBreakdown?: CoRentingMatchBreakdown;
 }
@@ -70,10 +72,19 @@ export class CoRentingService {
     filters: GetCoRentersInput,
     viewer: Record<string, unknown> | null = null,
   ) {
+    const search = (filters.search?.trim() || filters.name?.trim() || '').replace(
+      /[\\%_]/g,
+      '\\$&',
+    );
+    const sort: CoRenterSort = filters.sort ?? 'match';
+
     const applyFilters = (q: any) => {
       q = q.eq('is_co_renting', true).is('deleted_at', null);
       if (filters.matchingStatus) {
         q = q.eq('co_renting_matching_status', filters.matchingStatus);
+      }
+      if (search) {
+        q = q.ilike('full_name', `%${search}%`);
       }
       return q;
     };
@@ -98,7 +109,7 @@ export class CoRentingService {
 
     let items = (listResult.data ?? []) as CoRenterRow[];
 
-    if (viewer) {
+    if (viewer && sort !== 'recent') {
       const viewerMatchable = toCoRentingMatchable(viewer);
       items = items.map((row) => {
         const { score, breakdown } = scoreCoRenter(
@@ -107,10 +118,25 @@ export class CoRentingService {
         );
         return { ...row, matchScore: score, matchBreakdown: breakdown };
       });
+    }
+
+    const byCreatedDesc = (a: CoRenterRow, b: CoRenterRow) =>
+      new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+
+    if (sort === 'paid_first' || sort === 'unpaid_first') {
+      const direction = sort === 'paid_first' ? 1 : -1;
       items.sort(
         (a, b) =>
+          direction *
+            (Number(b.payment_status === 'paid') -
+              Number(a.payment_status === 'paid')) ||
           (b.matchScore ?? 0) - (a.matchScore ?? 0) ||
-          new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
+          byCreatedDesc(a, b),
+      );
+    } else if (sort === 'match' && viewer) {
+      items.sort(
+        (a, b) =>
+          (b.matchScore ?? 0) - (a.matchScore ?? 0) || byCreatedDesc(a, b),
       );
     }
 

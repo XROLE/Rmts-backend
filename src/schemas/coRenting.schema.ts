@@ -6,6 +6,13 @@ export const coRentingMatchingStatusSchema = z.enum([
   'matched',
 ]);
 
+export const coRenterSortSchema = z.enum([
+  'match',
+  'recent',
+  'paid_first',
+  'unpaid_first',
+]);
+
 /**
  * PATCH /co-renting/interest — a registered user records their co-renting
  * interest on their own roommate profile. All details are required so the
@@ -36,7 +43,9 @@ export const getCoRentersSchema = z.object({
     offset: z.coerce.number().int().min(0).default(0),
     matchingStatus: coRentingMatchingStatusSchema.optional(),
     token: z.string().optional(),
-    name: z.string().optional(),
+    name: z.string().trim().max(100).optional(),
+    search: z.string().trim().max(100).optional(),
+    sort: coRenterSortSchema.optional(),
   }),
 });
 
@@ -63,3 +72,4 @@ export type UpdateCoRentingStatusInput = z.infer<
 export type CoRentingMatchingStatus = z.infer<
   typeof coRentingMatchingStatusSchema
 >;
+export type CoRenterSort = z.infer<typeof coRenterSortSchema>;
